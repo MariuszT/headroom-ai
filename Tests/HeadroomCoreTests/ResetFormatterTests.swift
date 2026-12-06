@@ -4,8 +4,12 @@ import Foundation
 
 private let now = Date(timeIntervalSince1970: 1_788_537_404) // 2026-09-04 15:56 UTC
 
-@Test func noDateGivesADash() {
-    #expect(ResetFormatter.string(for: nil, now: now) == "—")
+@Test func anAbsurdPercentageIsPrintedRatherThanTrapping() {
+    #expect(LimitWindow.whole(1e30) == 999)
+    #expect(LimitWindow.whole(-5) == 0)
+    #expect(LimitWindow.whole(.nan) == 0)
+    #expect(LimitWindow.whole(.infinity) == 0)
+    #expect(LimitWindow(percent: 42.9, resetsAt: nil, label: "5h").wholePercent == 42)
 }
 
 @Test func aPastDateGivesNow() {

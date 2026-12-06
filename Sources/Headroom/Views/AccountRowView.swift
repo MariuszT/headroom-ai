@@ -128,7 +128,7 @@ struct AccountRowView: View {
                 resetConfirmation(resets)
             } else {
                 ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
-                    WindowLine(window: window)
+                    WindowLine(window: window, reservesResetColumn: windows.contains { $0.resetsAt != nil })
                 }
 
                 if let renewal {
@@ -266,6 +266,10 @@ struct AccountRowView: View {
 /// back.
 private struct WindowLine: View {
     let window: LimitWindow
+    /// Whether any line of this cell has a reset time to show. When none
+    /// does — right after a reset is spent, say — the column would be a blank
+    /// strip down the whole cell, and the bars get that width instead.
+    let reservesResetColumn: Bool
 
     var body: some View {
         HStack(spacing: 6) {
@@ -277,7 +281,7 @@ private struct WindowLine: View {
 
             Bar(value: window.percent, color: color)
 
-            Text("\(Int(window.percent))%")
+            Text("\(window.wholePercent)%")
                 .font(.system(size: 10, weight: .semibold).monospacedDigit())
                 .foregroundStyle(window.percent >= 80 ? color : .primary)
                 .lineLimit(1)
@@ -285,15 +289,18 @@ private struct WindowLine: View {
                 // it onto two lines — at exactly the moment the number matters most.
                 .frame(width: 36, alignment: .trailing)
 
-            // Drawn even with nothing to say. Without it a window with no reset
-            // time hands this column to its bar, and that bar and percentage
-            // stop lining up with the lines around them.
-            Text(window.resetsAt.map { ResetFormatter.string(for: $0) } ?? "")
-                .font(.system(size: 10).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                // "11 Sep 08:00" measures 66 pt at this size; 56 cut it off.
-                .frame(width: 70, alignment: .trailing)
+            // Drawn even with nothing to say, as long as some line of this
+            // cell has a time. Without it a window with no reset time hands
+            // this column to its bar, and that bar and percentage stop lining
+            // up with the lines around them.
+            if reservesResetColumn {
+                Text(window.resetsAt.map { ResetFormatter.string(for: $0) } ?? "")
+                    .font(.system(size: 10).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    // "11 Sep 08:00" measures 66 pt at this size; 56 cut it off.
+                    .frame(width: 70, alignment: .trailing)
+            }
         }
     }
 

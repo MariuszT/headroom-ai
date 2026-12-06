@@ -30,7 +30,7 @@ public enum ResetLine {
         let windows = usage?.windows ?? []
         let parts = credits.clears.map { label in
             guard let window = windows.first(where: { $0.label == label }) else { return label }
-            return "\(label) (\(Int(window.percent))%)"
+            return "\(label) (\(window.wholePercent)%)"
         }
         let head = parts.isEmpty ? "Reset limits" : "Reset " + parts.joined(separator: " + ")
         return "\(head)? \(credits.available) left"

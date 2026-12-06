@@ -10,8 +10,7 @@ public enum ResetFormatter {
 
     /// Time until a reset, in a form that reads at a glance. Under a day it
     /// counts down; beyond that it names the date.
-    public static func string(for date: Date?, now: Date = Date()) -> String {
-        guard let date else { return "—" }
+    public static func string(for date: Date, now: Date = Date()) -> String {
         let delta = date.timeIntervalSince(now)
         if delta <= 0 { return "now" }
         // Below a full minute `Int(delta / 60)` truncates to zero, and "in 0m"

@@ -110,7 +110,7 @@ public struct MenuBarReading: Equatable, Sendable, Identifiable {
         MenuBarReading(
             provider: provider,
             fill: percent,
-            text: percent.map { "\(Int($0))%" }
+            text: percent.map { "\(LimitWindow.whole($0))%" }
         )
     }
 }

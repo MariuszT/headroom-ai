@@ -10,6 +10,17 @@ public struct LimitWindow: Equatable, Sendable, Codable {
         self.resetsAt = resetsAt
         self.label = label
     }
+
+    /// The percentage as the whole number the panel prints.
+    public var wholePercent: Int { Self.whole(percent) }
+
+    /// `Int(_:)` traps on a value outside its range, and `percent` is whatever
+    /// number the provider's JSON carried — one absurd reading must not take
+    /// the app down every time the panel draws. Nothing real is near 999.
+    public static func whole(_ percent: Double) -> Int {
+        guard percent.isFinite else { return 0 }
+        return Int(min(max(percent, 0), 999))
+    }
 }
 
 public enum Staleness: Equatable, Sendable {
