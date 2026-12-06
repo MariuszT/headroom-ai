@@ -925,6 +925,9 @@ private actor ProfileCounter {
     let store = AccountStore(secrets: InMemorySecretStore())
     var subscriber = account()
     subscriber.hasSubscription = true
+    // Its organisation is known, so the one question counted below is the
+    // rate limit's — not `organisation(of:now:)`'s after the good reading.
+    subscriber.organizationUUID = "o-1"
     try store.upsert(subscriber)
     let counter = ProfileCounter(AnthropicProfile(
         email: "a@b.pl", plan: "default_claude_max_20x",
@@ -967,4 +970,123 @@ private actor ProfileCounter {
     _ = await poller.refresh(account: lapsed)
 
     #expect(try store.load().first?.subscriptionLapsed == false)
+}
+
+/// Every entry stored before organisations were told apart lacks the uuid, and
+/// until it has one its next sign-in can only be matched by the organisation's
+/// name. A good reading is the moment to learn it — and the id the renewal
+/// date and the manual order hang on must not move when it does.
+@Test func anOlderEntryLearnsItsOrganisationWithoutChangingIdentifier() async throws {
+    let data = try JSONSerialization.data(withJSONObject: [[
+        "provider": "anthropic", "email": "a@b.pl",
+        "accessToken": "tok", "refreshToken": "ref",
+        "expiresAt": 4_000_000_000, "needsReauth": false, "hasSubscription": true,
+    ]])
+    let store = AccountStore(secrets: InMemorySecretStore(data: data))
+    let older = try store.load()[0]
+    let counter = ProfileCounter(AnthropicProfile(
+        email: "a@b.pl", plan: "default_claude_max_20x",
+        organizationName: "Acme", hasSubscription: true, organizationUUID: "o-1"
+    ))
+    let clock = TestClock()
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([.success(usage(7))])],
+        oauth: [:],
+        profile: { _ in await counter.ask() },
+        clock: { await clock.reading() }
+    )
+
+    _ = await poller.refresh(account: older)
+    await clock.advance(by: 4000)
+    _ = await poller.refresh(account: try store.load()[0])
+
+    let saved = try store.load()[0]
+    #expect(saved.organizationUUID == "o-1")
+    #expect(saved.organizationName == "Acme")
+    #expect(saved.id == "anthropic:a@b.pl")
+    #expect(await counter.calls == 1)
+}
+
+/// An entry that already knows its organisation is never asked.
+@Test func anEntryThatKnowsItsOrganisationIsNotAskedAgain() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var known = account()
+    known.organizationUUID = "o-1"
+    try store.upsert(known)
+    let counter = ProfileCounter(lapsedProfile)
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([.success(usage(7))])],
+        oauth: [:],
+        profile: { _ in await counter.ask() }
+    )
+
+    _ = await poller.refresh(account: known)
+
+    #expect(await counter.calls == 0)
+}
+
+/// The profile question is a second network call, and the copy of the account
+/// the poll started with is older than both. Tokens stored meanwhile — a
+/// sign-in, a renewal — must survive what the poll then writes.
+@Test func learningAnOrganisationDoesNotWriteBackOlderTokens() async throws {
+    let data = try JSONSerialization.data(withJSONObject: [[
+        "provider": "anthropic", "email": "a@b.pl",
+        "accessToken": "tok", "refreshToken": "ref",
+        "expiresAt": 4_000_000_000, "needsReauth": false, "hasSubscription": true,
+    ]])
+    let store = AccountStore(secrets: InMemorySecretStore(data: data))
+    let older = try store.load()[0]
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([.success(usage(7))])],
+        oauth: [:],
+        profile: { _ in
+            var signedInAgain = try store.load()[0]
+            signedInAgain.accessToken = "fresh"
+            try store.update(signedInAgain)
+            return AnthropicProfile(
+                email: "a@b.pl", plan: nil, organizationName: "Acme", organizationUUID: "o-1"
+            )
+        }
+    )
+
+    _ = await poller.refresh(account: older)
+
+    let saved = try store.load()[0]
+    #expect(saved.accessToken == "fresh")
+    #expect(saved.organizationUUID == "o-1")
+}
+
+/// Signed in beside the older entry while only names could be compared, the
+/// same organisation can already have an entry of its own. The older one must
+/// not then claim the same workspace: both would match its next sign-in.
+@Test func anOlderEntryDoesNotClaimAnOrganisationAnotherEntryHolds() async throws {
+    let data = try JSONSerialization.data(withJSONObject: [[
+        "provider": "anthropic", "email": "a@b.pl",
+        "accessToken": "tok", "refreshToken": "ref", "organizationName": "Acme",
+        "expiresAt": 4_000_000_000, "needsReauth": false, "hasSubscription": true,
+    ]])
+    let store = AccountStore(secrets: InMemorySecretStore(data: data))
+    let older = try store.load()[0]
+    try store.upsert(Account(
+        provider: .anthropic, email: "a@b.pl", accessToken: "new", refreshToken: "ref",
+        expiresAt: .distantFuture, organizationName: "Acme Inc", organizationUUID: "o-1"
+    ))
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([.success(usage(7))])],
+        oauth: [:],
+        profile: { _ in
+            AnthropicProfile(email: "a@b.pl", plan: nil, organizationName: "Acme Inc", organizationUUID: "o-1")
+        }
+    )
+
+    _ = await poller.refresh(account: older)
+
+    let saved = try store.load()
+    #expect(saved.count == 2)
+    #expect(saved[0].organizationUUID == nil)
+    #expect(Set(saved.map(\.id)).count == 2)
 }

@@ -62,6 +62,11 @@ public actor Poller {
     /// When each account's profile was last asked after a rate limit — see
     /// `askingAboutSubscription`.
     private var profileAskedAt: [String: Date] = [:]
+    /// When each account was last asked which organisation it is — see
+    /// `organisation(of:now:)`. Kept apart from `profileAskedAt`: a question
+    /// asked after a good reading must not use up the hour in which a rate
+    /// limit may ask whether the subscription has ended.
+    private var organisationAskedAt: [String: Date] = [:]
 
     public init(
         store: AccountStore,
@@ -99,6 +104,7 @@ public actor Poller {
         failureCount[id] = nil
         refusals[id] = nil
         profileAskedAt[id] = nil
+        organisationAskedAt[id] = nil
     }
 
     /// A token lives for hours, so it is renewed only just before it expires —
@@ -152,26 +158,54 @@ public actor Poller {
             failureCount[account.id] = 0
             refusals[account.id] = nil
             nextDueAt[account.id] = now.addingTimeInterval(max(interval, Self.minimumInterval))
-            // Limits are being reported again, so whatever ended has been
-            // renewed. Left in the store, the old verdict would turn this
-            // account's next ordinary rate limit back into "has ended".
-            if current.subscriptionLapsed {
-                var renewed = current
-                renewed.subscriptionStatus = nil
-                renewed.hasSubscription = true
-                _ = try? store.update(renewed)
-            }
             // This fetch started (`now`, captured above) before a reset was
             // applied to this account's cache — its numbers are the pre-reset
             // ones the claim already corrected, so writing them back would
             // silently spend the reset a second time in the row's own display.
             // Treated as an ordinary success otherwise (no backoff): the read
             // itself worked fine, it is simply superseded.
+            let reading: AccountUsage
             if let appliedAt = resetAppliedAt[account.id], appliedAt > now {
-                return cache[account.id] ?? result
+                reading = cache[account.id] ?? result
+            } else {
+                cache[account.id] = result
+                reading = result
             }
-            cache[account.id] = result
-            return result
+            // Only after the reading is in the cache: what follows may ask
+            // the profile endpoint, and a reading already in hand must not be
+            // lost to a second request that fails to come back.
+            //
+            // Limits are being reported again, so whatever ended has been
+            // renewed. Left in the store, the old verdict would turn this
+            // account's next ordinary rate limit back into "has ended".
+            let wasLapsed = current.subscriptionLapsed
+            let organisation = await organisation(of: current, now: now)
+            if wasLapsed || organisation != nil {
+                // `amend`, not `update`: `current` was read before two network
+                // calls, and a sign-in or a token renewal can have stored
+                // fresher tokens since.
+                _ = try? store.amend(id: current.id) { entry, stored in
+                    if wasLapsed, entry.subscriptionLapsed {
+                        entry.subscriptionStatus = nil
+                        entry.hasSubscription = true
+                    }
+                    guard let organisation, entry.organizationUUID == nil else { return }
+                    // Another entry at this address can already hold that
+                    // organisation — signed in beside this one while only a
+                    // name could be compared, and the names differed. Two
+                    // entries claiming one workspace would both match its
+                    // next sign-in, and only the first would ever be renewed.
+                    let taken = stored.contains {
+                        $0.id != entry.id && $0.provider == entry.provider
+                            && $0.email.lowercased() == entry.email.lowercased()
+                            && $0.workspace == organisation.uuid
+                    }
+                    guard !taken else { return }
+                    entry.organizationUUID = organisation.uuid
+                    entry.organizationName = organisation.name ?? entry.organizationName
+                }
+            }
+            return reading
         } catch UsageError.rateLimited {
             await increaseBackoff(account.id)
             // A lapsed subscription is rate limited more than it is refused:
@@ -238,12 +272,34 @@ public actor Poller {
         var updated = current
         updated.plan = latest.plan
         updated.organizationName = latest.organizationName ?? updated.organizationName
+        updated.organizationUUID = latest.organizationUUID ?? updated.organizationUUID
         // A subscription the store remembers and the provider no longer
         // reports has ended, whatever word it uses for that.
         updated.subscriptionStatus = latest.subscriptionStatus
             ?? (current.hasSubscription && !latest.hasSubscription ? "ended" : nil)
         updated.hasSubscription = latest.hasSubscription
         return updated
+    }
+
+    /// The uuid an entry stored before organisations were told apart never
+    /// had, and the organisation's current name with it. Its `id` does not move — see `Account.idWorkspace` — but
+    /// `AccountStore.upsert` can then recognise its next sign-in for certain
+    /// instead of by the organisation's name, which is all it has until then:
+    /// a renamed organisation would otherwise arrive as a second row beside
+    /// the one that asked to be signed in.
+    ///
+    /// Asked only after a good reading — the token is known to work — and at
+    /// most once an hour per account, so an entry whose profile cannot be
+    /// reached costs one extra request an hour, not one per poll. Once the
+    /// uuid is stored the question is never asked again.
+    private func organisation(of current: Account, now: Date) async -> (uuid: String, name: String?)? {
+        guard current.provider == .anthropic, current.organizationUUID == nil, let profile else { return nil }
+        if let asked = organisationAskedAt[current.id], now.timeIntervalSince(asked) < 3600 { return nil }
+        organisationAskedAt[current.id] = now
+        guard let latest = try? await profile(current.accessToken),
+              let uuid = latest.organizationUUID
+        else { return nil }
+        return (uuid, latest.organizationName)
     }
 
     /// The reading for an account the provider will not report on, and the
