@@ -765,3 +765,206 @@ private struct FailingSecretStore: SecretStore {
 
     #expect(result.resets == resets)
 }
+
+/// What Anthropic answers once a subscription stops being paid for: the token
+/// stays valid, the profile reports no plan, and the usage endpoint refuses
+/// with the organisation error. Seen live on 2026-12-06.
+private let lapsedProfile = AnthropicProfile(
+    email: "a@b.pl", plan: "default_claude_ai",
+    organizationName: "a@b.pl's Organization",
+    hasSubscription: false, subscriptionStatus: "canceled"
+)
+
+/// A sequence of answers, one per call — a subscription that worked and then
+/// stopped.
+private actor ScriptedProvider: UsageProvider {
+    private var script: [Result<AccountUsage, Error>]
+    init(_ script: [Result<AccountUsage, Error>]) { self.script = script }
+    func fetch(account: Account) async throws -> AccountUsage {
+        try (script.count > 1 ? script.removeFirst() : script[0]).get()
+    }
+}
+
+/// The bug this pins: an account whose subscription lapsed kept showing its
+/// last good bars for days, labelled only "last checked 5 days ago" — the
+/// refusal's explanation was thrown away whenever a cached reading existed.
+@Test func aLapsedSubscriptionReplacesTheOldBarsWithAnExplanation() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var subscriber = account()
+    subscriber.hasSubscription = true
+    try store.upsert(subscriber)
+    let clock = TestClock()
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([
+            .success(usage(42)), .failure(UsageError.organizationNotAllowed),
+        ])],
+        profile: { _ in lapsedProfile },
+        clock: { await clock.reading() }
+    )
+    #expect(await poller.refresh(account: subscriber).staleness == .fresh)
+
+    await clock.advance(by: 400)
+    let result = await poller.refresh(account: subscriber)
+
+    guard case .error(let description) = result.staleness else {
+        Issue.record("expected the refusal to be shown, not the old reading")
+        return
+    }
+    #expect(description.contains("subscription has ended"))
+    #expect(result.windows.isEmpty)
+
+    let saved = try #require(try store.load().first)
+    #expect(saved.hasSubscription == false)
+    #expect(saved.plan == "default_claude_ai")
+    #expect(saved.needsReauth == false, "the token is alive — signing in again changes nothing")
+}
+
+/// The explanation has to outlive the passes that skip the account: a skipped
+/// check has no cached bars to fall back on any more, and its own note
+/// ("waiting out the backoff") would replace the one sentence that matters.
+@Test func aLapsedSubscriptionStaysExplainedWhileChecksAreSkipped() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    try store.upsert(account())
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: StubUsage(result: .failure(UsageError.organizationNotAllowed))],
+        profile: { _ in lapsedProfile }
+    )
+    _ = await poller.refreshAll(forced: true)
+
+    let backedOff = await poller.refreshAll()[account().id]
+    let tooSoon = await poller.refreshAll(forced: true)[account().id]
+
+    for result in [backedOff, tooSoon] {
+        guard case .error(let description) = result?.staleness else {
+            Issue.record("expected an error state")
+            continue
+        }
+        #expect(description.contains("subscription has ended"))
+    }
+}
+
+/// Paying again needs no action in the app: the token never died, so the next
+/// successful read simply brings the bars back.
+@Test func aRenewedSubscriptionBringsTheBarsBack() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    try store.upsert(account())
+    let clock = TestClock()
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([
+            .failure(UsageError.organizationNotAllowed), .success(usage(7)),
+        ])],
+        profile: { _ in lapsedProfile },
+        clock: { await clock.reading() }
+    )
+    _ = await poller.refresh(account: account())
+    await clock.advance(by: 3600)
+
+    let result = await poller.refresh(account: account())
+    #expect(result.staleness == .fresh)
+    #expect(result.session?.percent == 7)
+}
+
+/// The profile is asked only to word the refusal. When it cannot be had, what
+/// the store already says about the account decides — as it did before.
+@Test func anOrganizationRefusalSurvivesAnUnreachableProfile() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var subscriber = account()
+    subscriber.hasSubscription = true
+    try store.upsert(subscriber)
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: StubUsage(result: .failure(UsageError.organizationNotAllowed))],
+        profile: { _ in throw URLError(.notConnectedToInternet) }
+    )
+
+    guard case .error(let description) = await poller.refresh(account: subscriber).staleness else {
+        Issue.record("expected an error state")
+        return
+    }
+    #expect(description.contains("does have a subscription"))
+    #expect(try store.load().first?.hasSubscription == true)
+}
+
+/// Counts how often the profile is asked.
+private actor ProfileCounter {
+    private(set) var calls = 0
+    let answer: AnthropicProfile
+    init(_ answer: AnthropicProfile) { self.answer = answer }
+    func ask() -> AnthropicProfile { calls += 1; return answer }
+}
+
+/// What the lapsed account actually answered once it had been asked a few
+/// times: not the organisation refusal but a 429 with an hour's `Retry-After`,
+/// from a limiter that never looks at the subscription. "Rate limited" is then
+/// true and beside the point.
+@Test func aRateLimitedLapsedSubscriptionIsStillCalledLapsed() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var subscriber = account()
+    subscriber.hasSubscription = true
+    try store.upsert(subscriber)
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: StubUsage(result: .failure(UsageError.rateLimited))],
+        profile: { _ in lapsedProfile }
+    )
+
+    guard case .error(let description) = await poller.refresh(account: subscriber).staleness else {
+        Issue.record("expected an error state")
+        return
+    }
+    #expect(description.contains("subscription has ended"))
+    #expect(try store.load().first?.subscriptionLapsed == true)
+}
+
+/// A paid-up account that is merely rate limited keeps its bars and its plain
+/// note — and is not answered with a second request every time.
+@Test func anOrdinaryRateLimitAsksTheProfileOnceAnHourAtMost() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var subscriber = account()
+    subscriber.hasSubscription = true
+    try store.upsert(subscriber)
+    let counter = ProfileCounter(AnthropicProfile(
+        email: "a@b.pl", plan: "default_claude_max_20x",
+        hasSubscription: true, subscriptionStatus: "active"
+    ))
+    let clock = TestClock()
+    let poller = Poller(
+        store: store,
+        providers: [.anthropic: ScriptedProvider([
+            .success(usage(42)), .failure(UsageError.rateLimited),
+        ])],
+        profile: { _ in await counter.ask() },
+        clock: { await clock.reading() }
+    )
+    _ = await poller.refresh(account: subscriber)
+
+    await clock.advance(by: 600)
+    let first = await poller.refresh(account: subscriber)
+    await clock.advance(by: 600)
+    _ = await poller.refresh(account: subscriber)
+
+    if case .cached = first.staleness {} else { Issue.record("expected the last reading, marked stale") }
+    #expect(first.session?.percent == 42)
+    #expect(await counter.calls == 1)
+
+    await clock.advance(by: 3600)
+    _ = await poller.refresh(account: subscriber)
+    #expect(await counter.calls == 2)
+}
+
+/// Once the store says the subscription lapsed, a renewal has to unsay it —
+/// otherwise the renewed account's next ordinary 429 reads as "has ended".
+@Test func aSuccessfulReadForgetsTheLapse() async throws {
+    let store = AccountStore(secrets: InMemorySecretStore())
+    var lapsed = account()
+    lapsed.subscriptionStatus = "canceled"
+    try store.upsert(lapsed)
+    let poller = Poller(store: store, providers: [.anthropic: StubUsage(result: .success(usage(3)))])
+
+    _ = await poller.refresh(account: lapsed)
+
+    #expect(try store.load().first?.subscriptionLapsed == false)
+}

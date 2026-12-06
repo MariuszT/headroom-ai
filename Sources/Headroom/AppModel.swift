@@ -236,7 +236,8 @@ final class AppModel {
             redeemers: [
                 .anthropic: AnthropicResetClient(),
                 .openai: CodexResetClient(),
-            ]
+            ],
+            profile: { try await AnthropicProfileClient().fetch(accessToken: $0) }
         )
         for provider in Provider.allCases {
             sortModes[provider.rawValue] = preferences.sortMode(for: provider)
@@ -265,6 +266,16 @@ final class AppModel {
         let reading = store.reload(keeping: accounts)
         accounts = reading.accounts
         storeProblem = reading.message
+        // A subscription Anthropic itself reports as ended will not renew on
+        // the date the user once typed, so the date goes — otherwise the row,
+        // the dot on the icon and the reminder would all keep announcing a
+        // renewal that is not coming. Only on that confirmed answer: a refused
+        // token or an unreachable server says nothing about the plan, and the
+        // date stays. A renewed subscription starts a new cycle on a new day,
+        // so there is nothing worth keeping for later either.
+        for account in accounts where account.subscriptionLapsed {
+            preferences.setRenewal(nil, for: account.id)
+        }
         // Rebuilt here rather than once in `init`, because this also runs after
         // a sign-in: an account added mid-session must pick up a date it
         // already had, and re-reading is safe because `setRenewal` writes

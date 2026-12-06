@@ -41,6 +41,18 @@ public struct Account: Codable, Sendable, Equatable, Identifiable {
     /// access. Used to tell "the sign-in picked the wrong organisation" apart
     /// from "there is no subscription here to report".
     public var hasSubscription: Bool
+    /// The provider's word for the subscription when it last refused to report
+    /// usage — see `AnthropicProfile.subscriptionStatus`. Optional so that
+    /// accounts stored before this field existed still decode.
+    public var subscriptionStatus: String?
+
+    /// A subscription that used to be here and is not any more — cancelled or
+    /// unpaid. The token is still good and signing in again changes nothing;
+    /// only paying does.
+    public var subscriptionLapsed: Bool {
+        guard !hasSubscription, let subscriptionStatus else { return false }
+        return !["active", "trialing"].contains(subscriptionStatus)
+    }
 
     /// An account is identified by provider plus email, so signing the same
     /// account in again overwrites the existing entry rather than adding a
@@ -57,7 +69,8 @@ public struct Account: Codable, Sendable, Equatable, Identifiable {
         accountId: String? = nil,
         needsReauth: Bool = false,
         organizationName: String? = nil,
-        hasSubscription: Bool = false
+        hasSubscription: Bool = false,
+        subscriptionStatus: String? = nil
     ) {
         self.provider = provider
         self.email = email
@@ -69,5 +82,6 @@ public struct Account: Codable, Sendable, Equatable, Identifiable {
         self.needsReauth = needsReauth
         self.organizationName = organizationName
         self.hasSubscription = hasSubscription
+        self.subscriptionStatus = subscriptionStatus
     }
 }

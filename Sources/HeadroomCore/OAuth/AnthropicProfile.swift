@@ -21,19 +21,27 @@ public struct AnthropicProfile: Sendable, Equatable {
     /// The organisation's id — where a banked limit reset is claimed. See
     /// `AnthropicResetClient`.
     public let organizationUUID: String?
+    /// The organisation's own word for its subscription — `"active"`, or
+    /// `"canceled"` once it stops being paid for. Absent where there never was
+    /// one. This is the only place a lapsed subscription is said out loud: the
+    /// usage endpoint just refuses such a token the way it refuses an API
+    /// organisation's.
+    public let subscriptionStatus: String?
 
     public init(
         email: String,
         plan: String?,
         organizationName: String? = nil,
         hasSubscription: Bool = false,
-        organizationUUID: String? = nil
+        organizationUUID: String? = nil,
+        subscriptionStatus: String? = nil
     ) {
         self.email = email
         self.plan = plan
         self.organizationName = organizationName
         self.hasSubscription = hasSubscription
         self.organizationUUID = organizationUUID
+        self.subscriptionStatus = subscriptionStatus
     }
 }
 
@@ -55,6 +63,7 @@ public struct AnthropicProfileClient: Sendable {
             let uuid: String?
             let name: String?
             let rateLimitTier: String?
+            let subscriptionStatus: String?
         }
         let account: AccountBody?
         let organization: Organization?
@@ -94,7 +103,8 @@ public struct AnthropicProfileClient: Sendable {
             organizationName: result.organization?.name,
             hasSubscription: (result.account?.hasClaudeMax ?? false)
                 || (result.account?.hasClaudePro ?? false),
-            organizationUUID: result.organization?.uuid
+            organizationUUID: result.organization?.uuid,
+            subscriptionStatus: result.organization?.subscriptionStatus
         )
     }
 }

@@ -51,6 +51,21 @@ extension NetworkTests {
             }
         }
 
+        /// The shape a lapsed subscription answers with, taken from a real
+        /// account on 2026-12-06: the token still works, the plan is gone.
+        @Test func aCancelledSubscriptionIsReportedAsSuch() async throws {
+            MockProtocol.response = (200, Data(#"""
+            {"account": {"email": "x@y.pl", "has_claude_max": false, "has_claude_pro": false},
+             "organization": {"uuid": "o-1", "name": "x@y.pl's Organization",
+                              "organization_type": "claude_free", "billing_type": "none",
+                              "rate_limit_tier": "default_claude_ai",
+                              "subscription_status": "canceled"}}
+            """#.utf8))
+            let profile = try await AnthropicProfileClient(session: mockProfileSession()).fetch(accessToken: "tok")
+            #expect(profile.hasSubscription == false)
+            #expect(profile.subscriptionStatus == "canceled")
+        }
+
         @Test func aMissingOrganizationGivesANilPlan() async throws {
             MockProtocol.response = (200, Data(#"{"account": {"email": "x@y.pl"}}"#.utf8))
             let profile = try await AnthropicProfileClient(session: mockProfileSession()).fetch(accessToken: "tok")
